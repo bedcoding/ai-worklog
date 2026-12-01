@@ -10,7 +10,13 @@ import {
   writeJsonAtomic
 } from '../cache'
 import { claudeDefaultModel, locateClaude } from '../claude/locate'
-import { extractJson, runClaude, type ClaudeRunOptions, type StreamEvent } from '../claude/run'
+import {
+  extractJson,
+  runClaude,
+  type ClaudeRunOptions,
+  type RunResult,
+  type StreamEvent
+} from '../claude/run'
 import { renderTemplate } from '../prompts'
 import { getSettings } from '../settings'
 import {
@@ -23,6 +29,7 @@ import {
 import type {
   ActivityCache,
   DayDigest,
+  DayStreamEvent,
   DaySummary,
   PeriodPart,
   PeriodPartKind,
@@ -308,6 +315,60 @@ interface DayJson {
 const inflight = new Map<string, Promise<DaySummary>>()
 
 /**
+ * 일별 요약이 만들어지는 대로 소식을 받을 곳이다.
+ * 화면이 등록하고, 비어 있으면 예전처럼 json 한 덩이로 받는다.
+ */
+let dayStreamListener: ((e: DayStreamEvent) => void) | null = null
+
+export function setDayStreamListener(fn: ((e: DayStreamEvent) => void) | null): void {
+  dayStreamListener = fn
+}
+
+/**
+ * 일별 요약을 쓰는 claude 호출이다.
+ * 받는 곳이 있으면 글이 만들어지는 대로 흘린다.
+ *
+ * 일별 요약은 수십 초가 걸리는데, 예전에는 끝날 때까지 화면에 변화가 없어 멈춘 것과 구별되지 않았다.
+ * 누른 날짜만이 아니라 전체 정리와 자동 실행도 이 길을 지나므로 여기서 한 번에 알린다.
+ */
+async function runDayClaude(date: string, prompt: string): Promise<RunResult> {
+  const opts = await claudeOpts()
+  const listener = dayStreamListener
+  if (!listener) return runClaude(prompt, opts)
+  let startedAt = Date.now()
+  let attempt = 1
+  const send = (e: Pick<DayStreamEvent, 'kind' | 'text' | 'count'>): void => {
+    // 화면에 알리지 못해도 요약은 끝까지 만든다
+    try {
+      listener({ date, startedAt, attempt, ...e })
+    } catch {
+      // 창이 닫히는 중일 수 있다
+    }
+  }
+  send({ kind: 'start' })
+  try {
+    return await runClaude(prompt, {
+      ...opts,
+      onStream: (e) => {
+        if (e.kind === 'reset') {
+          // 재시도는 처음부터 다시 쓴다.
+          // 화면도 받은 글을 버리고 시간을 새로 센다.
+          attempt += 1
+          startedAt = Date.now()
+          send({ kind: 'start' })
+        } else if (e.kind === 'tokens') {
+          send({ kind: 'tokens', count: e.count })
+        } else {
+          send({ kind: e.kind, text: e.text })
+        }
+      }
+    })
+  } finally {
+    send({ kind: 'end' })
+  }
+}
+
+/**
  * 일별 요약을 확보한다. digestHash가 같은 캐시가 있으면 claude를 호출하지 않는다.
  * @param preCollected 기간 스캔에서 이미 만든 다이제스트 (재수집 방지)
  */
@@ -365,7 +426,7 @@ async function generateDaySummary(
     weekday: weekdayKo(date),
     digest: renderDigestText(digest)
   })
-  const run = await runClaude(prompt, await claudeOpts())
+  const run = await runDayClaude(date, prompt)
   const parsed = extractJson<DayJson>(run.text)
 
   const summary: DaySummary = {

@@ -251,6 +251,24 @@ export interface PeriodStreamEvent {
   count?: number
 }
 
+/**
+ * 만들어지는 중인 일별 요약의 소식.
+ * 날짜 요약은 화면 밖(전체 정리, 자동 실행)에서도 시작되므로 시작과 끝을 main이 알린다.
+ * 화면이 중간에 붙어도 흐른 시간이 맞도록 매번 시작 시각과 시도 횟수를 함께 보낸다.
+ */
+export interface DayStreamEvent {
+  date: string
+  /** start는 새 시도의 시작이다. 재시도면 그때까지 받은 글을 버린다 */
+  kind: 'start' | 'thinking' | 'tokens' | 'delta' | 'end'
+  /** 이번 시도를 시작한 시각 (ms) */
+  startedAt: number
+  /** 몇 번째 시도인지. 1부터 센다 */
+  attempt: number
+  text?: string
+  /** kind가 tokens일 때의 누적 생각 토큰 수 */
+  count?: number
+}
+
 /** 주간/월간 자유 텍스트 요약. key 예: "2026-W29", "2026-07" */
 export interface PeriodSummary {
   key: string
@@ -379,7 +397,8 @@ export const IPC = {
   pipelineError: 'pipeline:error',
   dayUpdated: 'day:updated',
   authState: 'auth:state',
-  busyState: 'busy:state'
+  busyState: 'busy:state',
+  dayStream: 'day:stream'
 } as const
 
 export interface PeriodRequest {
@@ -448,6 +467,11 @@ export interface WorklogApi {
    * reset은 재시도로 처음부터 다시 쓴다는 뜻이므로 받아둔 글을 버려야 한다.
    */
   onPeriodStream(cb: (e: PeriodStreamEvent) => void): () => void
+  /**
+   * 일별 요약이 만들어지는 동안의 소식을 받는다.
+   * 누른 날짜뿐 아니라 전체 정리와 자동 실행이 만드는 날짜도 온다.
+   */
+  onDayStream(cb: (e: DayStreamEvent) => void): () => void
   cancelBackfill(): Promise<void>
   copyToClipboard(text: string): Promise<void>
   /** 창 고정 여부. 고정 중에는 포커스를 잃어도 창이 닫히지 않는다 */

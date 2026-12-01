@@ -24,6 +24,7 @@ const api: WorklogApi = {
   getPeriod: (key) => ipcRenderer.invoke(IPC.periodGet, key),
   generatePeriod: (req, part) => ipcRenderer.invoke(IPC.periodGenerate, req, part),
   onPeriodStream: subscribe(IPC.periodStream),
+  onDayStream: subscribe(IPC.dayStream),
   cancelBackfill: () => ipcRenderer.invoke(IPC.backfillCancel),
   copyToClipboard: (text) => ipcRenderer.invoke(IPC.clipboardWrite, text),
   getAppVersion: () => ipcRenderer.invoke(IPC.appGetVersion),

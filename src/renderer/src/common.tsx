@@ -162,9 +162,18 @@ export function Spinner({ label }: { label: string }): ReactNode {
 export function Elapsed({ since }: { since: number }): ReactNode {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    // 초가 바뀌는 순간에 맞춰 갱신한다.
+    // 일정 간격으로 세면 같은 시작 시각을 보는 두 표시(행 배지와 상세)가 마운트한 때에 따라 1초씩 어긋난다.
+    const untilNextSecond = (n: number): number => 1000 - ((n - since) % 1000) + 5
+    let t: ReturnType<typeof setTimeout>
+    const tick = (): void => {
+      const n = Date.now()
+      setNow(n)
+      t = setTimeout(tick, untilNextSecond(n))
+    }
     setNow(Date.now())
-    const t = setInterval(() => setNow(Date.now()), 1000)
-    return () => clearInterval(t)
+    t = setTimeout(tick, untilNextSecond(Date.now()))
+    return () => clearTimeout(t)
   }, [since])
   return <>{Math.max(0, Math.floor((now - since) / 1000))}초</>
 }

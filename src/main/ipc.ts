@@ -17,7 +17,8 @@ import {
   getCachedPeriod,
   getDayCandidate,
   getRangeStatus,
-  resolveCandidate
+  resolveCandidate,
+  setDayStreamListener
 } from './pipeline/summarizer'
 import { cancelBackfill, resetCancel, type ProgressFn } from './pipeline/queue'
 import { DEFAULT_PROMPTS } from './prompts'
@@ -69,6 +70,8 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   const progress: ProgressFn = (p: BackfillProgress) => push(IPC.backfillProgress, p)
   const progressIdle = (): void =>
     progress({ done: 0, total: 0, currentDate: null, phase: 'idle' })
+  // 날짜 요약은 누른 것, 전체 정리, 자동 실행 어디서 시작했든 같은 곳으로 흘린다
+  setDayStreamListener((e) => push(IPC.dayStream, e))
 
   // 편집용. 읽지 못하면 기본값 대신 실패한다 (기본값 스냅샷이 되돌아와 실제 설정을 덮는다)
   ipcMain.handle(IPC.settingsGet, () => getSettingsForEdit())

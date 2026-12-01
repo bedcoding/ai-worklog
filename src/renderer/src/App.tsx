@@ -1,8 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { AUTH_FAILURE_MESSAGE, isAuthFailureMessage } from '@shared/claude-error'
+import { shortDateKo } from '@shared/dates'
 import type { BackfillProgress, PipelineError } from '@shared/types'
 import StatusBar from './StatusBar'
-import { Tip } from './common'
+import { Elapsed, Tip } from './common'
 import SettingsView from './views/SettingsView'
 import SummaryView from './views/SummaryView'
 
@@ -171,13 +172,23 @@ function ProgressBanner({ p }: { p: BackfillProgress }): ReactNode {
   // 그 사이(최대 2분) 화면이 그대로면 눌리지 않은 것처럼 보이므로 눌렀다는 사실을 남긴다.
   // 생성이 끝나면 phase가 idle이 되어 이 배너 자체가 사라지므로 상태를 되돌릴 필요가 없다.
   const [stopping, setStopping] = useState(false)
-  const phaseLabel = stopping
-    ? `${p.currentDate ?? '지금 날짜'}까지 만들고 중단합니다`
-    : p.phase === 'scan'
-      ? '기록 스캔 중'
-      // 날짜는 붙이지 않는다. 목록에서 그 날짜 행이 직접 불을 켜므로,
-      // 여기에 ISO 날짜를 괄호로 또 적으면 날짜가 있어야 할 자리에서 멀어진다.
-      : `일별 요약 생성 중 ${p.done}/${p.total}`
+  // 지금 날짜를 만들기 시작한 때이고, 날짜가 넘어갈 때마다 새로 센다
+  const [since, setSince] = useState(() => Date.now())
+  useEffect(() => setSince(Date.now()), [p.currentDate])
+  const phaseLabel: ReactNode = stopping ? (
+    `${p.currentDate ? shortDateKo(p.currentDate) : '지금 날짜'}까지 만들고 중단합니다`
+  ) : p.phase === 'scan' ? (
+    '기록 스캔 중'
+  ) : p.currentDate ? (
+    // 지금 만드는 날짜와 그 날짜에 흐른 시간을 적는다.
+    // 전체 정리는 오래된 날짜부터 만드는데 목록은 최근 날짜가 위라, 불이 켜진 행은 대개 화면 밖에 있다.
+    // 여기에 날짜가 없으면 무엇을 만드는지도, 멈추지 않았는지도 알 수 없었다.
+    <>
+      {shortDateKo(p.currentDate)} 생성 중 <Elapsed since={since} /> ({p.done}/{p.total} 완료)
+    </>
+  ) : (
+    `일별 요약 생성 중 ${p.done}/${p.total}`
+  )
   const pct = p.total > 0 ? Math.round((p.done / p.total) * 100) : undefined
   return (
     <div className="progress-wrap">

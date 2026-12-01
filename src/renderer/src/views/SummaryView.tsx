@@ -4,6 +4,7 @@ import { isBackfillRunning, isBusy, isOtherRunning } from '@shared/busy'
 import { isAuthFailureMessage } from '@shared/claude-error'
 import { groupByProject, renderGroupedItems } from '@shared/day-items'
 import { renderDigestText } from '@shared/digest-text'
+import { readPartialDay } from '@shared/partial-day'
 import { rangeStateOf } from '@shared/range-state'
 import { cursorOf, keyOf, labelOf, rangeOf, shift, withSpan, type Cursor, type Span } from '@shared/span'
 import type {
@@ -11,6 +12,7 @@ import type {
   BackfillProgress,
   DayDigest,
   DaySummary,
+  DaySummaryItem,
   PeriodPart,
   PeriodPartKind,
   PeriodSummary,
@@ -99,6 +101,12 @@ interface StreamState {
   tokens: number
 }
 
+/** 만들어지는 중인 일별 요약 */
+interface DayLive extends StreamState {
+  /** claude가 끝났다. 결과가 화면에 올 때까지는 마지막 모습을 남긴다 */
+  ended: boolean
+}
+
 /** 그 날의 원본 내역과, 그것이 어디서 왔는지 */
 interface DayRaw {
   digest: DayDigest
@@ -147,6 +155,9 @@ export default function SummaryView({
   // 만들어지는 중인 상태. 저장되는 것은 아니고 화면에만 흐른다.
   // startedAt이 있으면 초가 올라간다. 모델이 조용한 구간에도 화면이 살아 있어야 한다.
   const [stream, setStream] = useState<StreamState>(IDLE_STREAM)
+  // 날짜별로 만들어지는 중인 요약이다.
+  // 누른 날짜 말고도 전체 정리와 자동 실행이 만드는 날짜가 있어 날짜마다 따로 둔다.
+  const [dayLive, setDayLive] = useState<Map<string, DayLive>>(new Map())
   const [openDate, setOpenDate] = useState<string | null>(null)
   // 누른 작업(정리, 요약 생성, 비교 고르기, 조합)이 실패한 이유다.
   // 목록을 다시 읽어도 지우지 않는다.
@@ -286,6 +297,45 @@ export default function SummaryView({
     []
   )
 
+  // 날짜 요약도 만들어지는 대로 흘린다.
+  // 시작과 끝은 main이 알린다.
+  // 화면이 중간에 붙었으면 시작을 못 봤으므로, 시작 시각이 다르면 새 시도로 보고 받은 것부터 쌓는다.
+  useEffect(
+    () =>
+      window.api.onDayStream((e) =>
+        setDayLive((prev) => {
+          const cur = prev.get(e.date)
+          if (e.kind === 'end') {
+            return cur ? new Map(prev).set(e.date, { ...cur, ended: true }) : prev
+          }
+          const base: DayLive =
+            e.kind === 'start' || !cur || cur.startedAt !== e.startedAt
+              ? { ...IDLE_STREAM, startedAt: e.startedAt, attempt: e.attempt, ended: false }
+              : cur
+          const next: DayLive =
+            e.kind === 'thinking'
+              ? { ...base, thinking: base.thinking + (e.text ?? '') }
+              : e.kind === 'tokens'
+                ? { ...base, tokens: e.count ?? base.tokens }
+                : e.kind === 'delta'
+                  ? { ...base, text: base.text + (e.text ?? '') }
+                  : base
+          return new Map(prev).set(e.date, next)
+        })
+      ),
+    []
+  )
+
+  /** 끝난 생성의 모습을 지운다. 새로 시작할 때 앞의 것이 잠깐 비치지 않게 한다 */
+  const clearEndedLive = (date?: string): void =>
+    setDayLive((prev) => {
+      const gone = [...prev].filter(([d, l]) => l.ended && (date === undefined || d === date))
+      if (gone.length === 0) return prev
+      const next = new Map(prev)
+      for (const [d] of gone) next.delete(d)
+      return next
+    })
+
   // 전체 정리 중에 한 날짜가 끝나면 목록을 다시 읽는다. 끝난 행이 계속 '요약 생성'으로
   // 남아 있으면 불이 켜진 한 줄 말고는 아무 일도 없는 것처럼 보인다.
   // 조용히 읽는다. 스피너를 띄우면 날짜마다 목록 위에서 한 번씩 번쩍인다.
@@ -336,6 +386,7 @@ export default function SummaryView({
   }, [])
 
   const generateDay = (date: string, force?: boolean): void => {
+    clearEndedLive(date)
     setBusyDate(date)
     setError(null)
     window.api
@@ -380,6 +431,7 @@ export default function SummaryView({
   }
 
   const runBackfill = (force = false): void => {
+    clearEndedLive()
     setBackfilling(true)
     setError(null)
     window.api
@@ -455,6 +507,16 @@ export default function SummaryView({
   // 지금 만들고 있는 날짜. 하루만 만들 때도, 전체 정리로 여러 날을 훑을 때도
   // 그 날짜 행에 불이 켜져야 한다. 어느 쪽이 시작했는지는 화면에서 중요하지 않다.
   const workingDate = busyDate ?? progress?.currentDate ?? null
+  // 자동 실행처럼 이 화면이 시작하지 않은 생성도 소식이 오면 그 행에 불을 켠다
+  const isWorking = (date: string): boolean =>
+    date === workingDate || dayLive.get(date)?.ended === false
+  // 그 날짜에 보여 줄 진행 모습이다.
+  // 이 화면이 기다리는 생성은 결과가 올 때까지 끝난 모습을 남긴다.
+  // 그래야 claude가 끝난 순간과 결과가 도착한 순간 사이에 빈 화면이 끼지 않는다.
+  const liveOf = (date: string): DayLive | null => {
+    const l = dayLive.get(date)
+    return l && (date === workingDate || !l.ended) ? l : null
+  }
 
   // 확인할 것이 오늘 하나뿐이면 그 행에만 표시한다. 그 이상이면 아직 행조차 없는
   // 날짜가 섞여 있어 행에 붙일 수 없다. 그때만 줄로 알린다.
@@ -621,6 +683,7 @@ export default function SummaryView({
         {days.map((date) => {
           const s = summaries.get(date)
           const open = openDate === date
+          const live = liveOf(date)
           // 제목에 없고 항목에만 걸린 날짜는 왜 걸렸는지 보이지 않는다. 그 줄을 붙여 준다
           const hits =
             q && !(s?.headline ?? '').toLowerCase().includes(q.toLowerCase())
@@ -648,10 +711,19 @@ export default function SummaryView({
                 {readingToday && date === today ? (
                   // 오늘은 하루가 끝나지 않아 저장하지 않는다. 열 때마다 원본을 읽는다
                   <span className="badge busy">기록 읽는 중</span>
-                ) : workingDate === date ? (
+                ) : isWorking(date) ? (
                   // 요약이 이미 있는 날짜를 다시 만들 때도 진행이 보여야 한다.
                   // 예전에는 그 행이 'AI 요약됨'으로 남아, 다른 날짜가 왜 다 잠겼는지 알 수 없었다.
-                  <span className="badge busy">생성 중</span>
+                  // 접힌 행에서도 초가 올라가야 멈추지 않았다는 것이 보인다.
+                  <span className="badge busy">
+                    생성 중
+                    {live && !live.ended && (
+                      <>
+                        {' '}
+                        <Elapsed since={live.startedAt} />
+                      </>
+                    )}
+                  </span>
                 ) : candidates.has(date) ? (
                   <span className="badge on">새 요약</span>
                 ) : s?.empty ? (
@@ -695,7 +767,8 @@ export default function SummaryView({
                 <DayDetail
                   date={date}
                   summary={s ?? null}
-                  busy={workingDate === date}
+                  busy={isWorking(date)}
+                  live={live}
                   anyBusy={busy}
                   onGenerate={(force) => generateDay(date, force)}
                   candidate={candidates.get(date) ?? null}
@@ -841,38 +914,71 @@ function PeriodPartBlock({
 }
 
 /**
- * 만드는 중에 보여주는 것. 본문이 나오기까지 수십 초 걸리므로 그 사이가 비면
- * 멈춘 것처럼 보인다. 흐른 시간은 모델의 신호와 무관하게 늘 움직인다.
+ * 기간 요약의 한 부분을 만드는 중에 보여 주는 것.
+ * 본문이 나오기까지 수십 초 걸리므로 그 사이가 비면 멈춘 것처럼 보인다.
  */
 function Working({ stream }: { stream: StreamState }): ReactNode {
+  return (
+    <>
+      <div>
+        <WorkingLine stream={stream} />
+      </div>
+      <WorkingBody stream={stream} />
+    </>
+  )
+}
+
+/**
+ * 만드는 중에 무엇을 하고 있는지 한 줄로 말한다.
+ * 흐른 시간은 모델의 신호와 무관하게 늘 움직여서, 조용한 구간에도 멈추지 않았다는 것이 보인다.
+ * 날짜 카드는 좁으므로 접히지 않게 짧게 쓴다.
+ */
+function WorkingLine({ stream }: { stream: StreamState }): ReactNode {
+  // 첫 응답이 오기 전에는 claude가 무엇을 하는지 알 방법이 없다.
+  // '기록을 읽는 중'처럼 로컬에서 하는 일로 들리는 말은 거짓이라, 기다린다고만 말한다.
+  const working = stream.text
+    ? 'claude가 쓰는 중'
+    : stream.thinking || stream.tokens > 0
+      ? 'claude가 생각하는 중'
+      : '첫 응답을 기다리는 중'
+
+  return (
+    <span className="muted">
+      <span className="spin" /> {working} (<Elapsed since={stream.startedAt} />
+      {/* 생각 토큰은 글자보다 먼저 오지만 아예 안 오는 프롬프트도 있다 */}
+      {stream.tokens > 0 && !stream.text && `, ${stream.tokens} 토큰`}
+      {/* 재시도는 조용히 일어나면 그냥 멈춘 것으로 보인다 */}
+      {stream.attempt > 1 && `, ${stream.attempt}번째 시도`})
+    </span>
+  )
+}
+
+/**
+ * 만들어지는 중인 내용이다.
+ * 본문이 시작되기 전에는 생각 과정을, 시작된 뒤에는 본문을 보인다.
+ * 본문을 그대로 흘리지 않을 때는 renderText로 그린다.
+ */
+function WorkingBody({
+  stream,
+  renderText
+}: {
+  stream: StreamState
+  renderText?: (text: string) => ReactNode
+}): ReactNode {
   const thinkBox = useRef<HTMLDivElement>(null)
 
-  // 생각이 길어지면 새 글이 상자 밖으로 밀린다. 아래로 붙여 둔다
+  // 생각이 길어지면 새 글이 상자 밖으로 밀린다.
+  // 아래로 붙여 둔다.
   useEffect(() => {
     const el = thinkBox.current
     if (el) el.scrollTop = el.scrollHeight
   }, [stream.thinking])
 
-  // 첫 응답이 오기 전에는 claude가 무엇을 하는지 알 방법이 없다. '기록을 읽는 중'
-  // 같은 말은 로컬에서 뭔가 하는 것처럼 들려 거짓이다. 보냈고 기다린다고만 말한다.
-  // 실측으로 이 구간이 1분까지 간다. 상한을 함께 적어야 무한정으로 읽히지 않는다.
-  const working = stream.text
-    ? 'claude가 쓰고 있습니다'
-    : stream.thinking || stream.tokens > 0
-      ? 'claude가 생각하고 있습니다'
-      : '요청을 보내고 첫 응답을 기다리고 있습니다'
-
   return (
     <>
-      <div className="muted">
-        <span className="spin" /> {working} <Elapsed since={stream.startedAt} />
-        {/* 생각 토큰은 글자보다 먼저 오지만 아예 안 오는 프롬프트도 있다 */}
-        {stream.tokens > 0 && !stream.text && ` · ${stream.tokens} 토큰`}
-        {/* 재시도는 조용히 일어나면 그냥 멈춘 것으로 보인다 */}
-        {stream.attempt > 1 && ` · ${stream.attempt}번째 시도`}
-      </div>
-      {/* 생각 내용은 요약이 아니다. 이름을 붙여 두지 않으면 무엇이 결과인지 갈리지 않는다.
-          저장하지 않는다. 본문이 시작되면 자리를 비운다. */}
+      {/* 생각 내용은 요약이 아니다.
+          이름을 붙여 두지 않으면 무엇이 결과인지 갈리지 않는다.
+          저장하지 않고, 본문이 시작되면 자리를 비운다. */}
       {!stream.text && stream.thinking && (
         <div className="thinking-box">
           <span className="thinking-label">생각 과정 (요약에 들어가지 않습니다)</span>
@@ -881,7 +987,8 @@ function Working({ stream }: { stream: StreamState }): ReactNode {
           </div>
         </div>
       )}
-      {stream.text && <div className="pre streaming">{stream.text}</div>}
+      {stream.text &&
+        (renderText ? renderText(stream.text) : <div className="pre streaming">{stream.text}</div>)}
     </>
   )
 }
@@ -890,6 +997,7 @@ function DayDetail({
   date,
   summary,
   busy,
+  live,
   anyBusy,
   onGenerate,
   raw,
@@ -903,6 +1011,8 @@ function DayDetail({
   date: string
   summary: DaySummary | null
   busy: boolean
+  /** 만들어지는 중인 모습. claude를 부르기 전(원본을 읽는 동안)에는 null이다 */
+  live: DayLive | null
   anyBusy: boolean
   onGenerate: (force?: boolean) => void
   /** 기존 요약을 덮지 않고 옆에 둔 새 요약 */
@@ -924,6 +1034,12 @@ function DayDetail({
   useEffect(() => {
     if (hasAi || candidate) setSub('ai')
   }, [hasAi, !!candidate])
+
+  // 만들기 시작하면 그 진행이 보이는 AI 탭으로 옮긴다.
+  // 원본 탭에 머물면 눌렀는데 아무 일도 없는 것처럼 보인다.
+  useEffect(() => {
+    if (busy) setSub('ai')
+  }, [busy])
 
   /**
    * 행을 펼치는 순간 원본 내역을 확보한다.
@@ -967,7 +1083,21 @@ function DayDetail({
         {sub === 'raw' && digest && <CopyButton text={renderDigestText(digest)} label="원본 복사" />}
       </div>
 
-      {sub === 'ai' && candidate && hasAi && (
+      {/* 만드는 중에는 버튼 대신 진행을 보인다.
+          무엇을 하는지, 얼마나 흘렀는지, 지금까지 쓴 항목이 보여야 멈춘 것과 구별된다. */}
+      {sub === 'ai' && busy && (
+        <>
+          {live ? (
+            <WorkingLine stream={live} />
+          ) : (
+            // claude를 부르기 전에 그날 원본을 읽고 커밋을 붙이는 동안이다
+            <Spinner label="원본 내역을 읽는 중" />
+          )}
+          {live && <WorkingBody stream={live} renderText={(t) => <PartialDayBody text={t} />} />}
+        </>
+      )}
+
+      {sub === 'ai' && !busy && candidate && hasAi && (
         <CandidateCompare
           current={summary}
           candidate={candidate}
@@ -978,6 +1108,7 @@ function DayDetail({
       )}
 
       {sub === 'ai' &&
+        !busy &&
         !(candidate && hasAi) &&
         (hasAi ? (
           summary.fallbackText ? (
@@ -995,7 +1126,7 @@ function DayDetail({
                     disabled={anyBusy}
                     onClick={() => onGenerate(true)}
                   >
-                    {busy ? '생성 중' : '다시 생성'}
+                    다시 생성
                     {/* 같은 카드의 '새로고침'과 성격이 반대다. 그쪽은 원본을 다시 읽고
                         이쪽은 claude를 부른다. 어느 쪽이 쿼터를 쓰는지 적어 둔다. */}
                     <Tip
@@ -1026,7 +1157,7 @@ function DayDetail({
               disabled={anyBusy}
               onClick={() => onGenerate()}
             >
-              {busy ? '생성 중' : 'AI 요약 생성'}
+              AI 요약 생성
               <Tip
                 toLeft
                 up
@@ -1096,11 +1227,33 @@ function DayDetail({
  */
 function SummaryBody({ summary }: { summary: DaySummary }): ReactNode {
   if (summary.fallbackText) return <div className="pre">{summary.fallbackText}</div>
+  return <DayItemsView headline={summary.headline ?? ''} items={summary.items ?? []} />
+}
+
+/**
+ * 만들어지는 중인 일별 요약이다.
+ * 일별 요약은 JSON으로 오므로 그대로 흘리면 따옴표와 괄호가 보인다.
+ * 지금까지 나온 제목과 항목만 다 만든 요약과 같은 모양으로 그린다.
+ */
+function PartialDayBody({ text }: { text: string }): ReactNode {
+  const p = readPartialDay(text)
+  // 프롬프트를 고쳐 JSON이 아닌 글로 받는 경우다.
+  // 다 만든 뒤에도 글을 그대로 보이므로 지금도 그대로 흘린다.
+  if (!p.json) return <div className="pre streaming">{text}</div>
+  // 업무가 한 글자라도 온 항목만 그린다.
+  // 프로젝트명이 덜 온 항목까지 그리면 'shop'이 따로 묶였다가 'shop-web'으로 합쳐지며 줄이 튄다.
+  const items = p.items.filter((i) => i.work)
+  if (p.headline === null && items.length === 0) return null
+  return <DayItemsView headline={p.headline ?? ''} items={items} />
+}
+
+/** 일별 요약의 제목과 항목. 다 만든 요약과 만들어지는 중인 요약이 같은 모양을 쓴다 */
+function DayItemsView({ headline, items }: { headline: string; items: DaySummaryItem[] }): ReactNode {
   return (
     <>
-      <strong className="selectable">{summary.headline}</strong>
+      <strong className="selectable">{headline}</strong>
       <div className="items">
-        {groupByProject(summary.items ?? []).map((g) => (
+        {groupByProject(items).map((g) => (
           <div key={g.project} className="item-group">
             <div className="muted">[{g.project}]</div>
             {g.works.map((work, idx) => (
